@@ -1,173 +1,227 @@
-// DarknessHub relay v2 (Node 18+, sem dependencias): Players Using (/ping, /list) + Chat All (/chat, /chat/send).
-// Substitui o relay antigo: as rotas /ping e /list continuam iguais. Rodar: node server.js
-// Variaveis de ambiente (todas opcionais):
-//   PORT              porta HTTP (Render/Railway/Fly ja definem)
-//   HUB_KEY           mesma chave de CFG.PresenceKey no hub (header x-hub-key); vazio = aberto
-//   HUB_OWNER_TOKEN   segredo do dono: so quem manda esse token em CFG.OwnerToken aparece com destaque de Owner no chat
-//   HUB_BAN           ids de usuario separados por virgula que nao podem enviar mensagens no chat
 "use strict";
+// DarknessHub Presence Relay v2 (Node >= 18, sem dependencias).
+// Endpoints:
+//   GET  /                         -> {ok:true}
+//   POST /ping        (x-hub-key)   {v,u,n,d,p,j,hide}        -> {ok:true} | {ok:true,banned:true,reason,by,ago,left,perm}
+//   GET  /check?u=ID  (x-hub-key)                              -> {banned:false} | {banned:true,reason,by,ago,left,perm}
+//   GET  /list?p=PLACE (x-admin-key)                           -> {users:[{u,n,d,p,j}]}
+//   POST /admin/ban   (x-admin-key) {u,n,d,reason,seconds,by}  seconds = 0 -> permanente
+//   POST /admin/unban (x-admin-key) {u}
+//   GET  /admin/bans  (x-admin-key)                            -> {bans:[{u,n,d,reason,by,ago,left,perm}]}
+// Variaveis de ambiente:
+//   HUB_KEY         mesma chave de CFG.PresenceKey no hub
+//   ADMIN_KEY       chave do dono (>= 16 caracteres). NUNCA coloque no script do hub; cole na aba Admin
+//   BANS_FILE       onde guardar os bans (ex.: /data/bans.json com um Volume do Railway montado em /data)
+//   OWNER_USER_IDS  opcional, ex.: 123,456 (UserIds que o relay se recusa a banir)
+//   PORT            definido pelo Railway
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
 
 const PORT = Number(process.env.PORT) || 3000;
 const HUB_KEY = process.env.HUB_KEY || "";
-const OWNER_TOKEN = process.env.HUB_OWNER_TOKEN || "";
-const BANNED = new Set((process.env.HUB_BAN || "").split(",").map(s => s.trim()).filter(Boolean));
-const EPOCH = Date.now();
-const PRESENCE_TTL = 45000;      // presenca some se o cliente ficar 45 s sem enviar /ping
-const CHAT_ACTIVE_TTL = 35000;   // "online" no chat = quem consultou /chat nos ultimos 35 s
-const MAX_MSGS = 200;            // historico por jogo
-const MAX_LEN = 200;             // caracteres por mensagem
-const MIN_GAP_MS = 900;          // intervalo minimo entre mensagens do mesmo usuario
-const MAX_WAIT_S = 25;           // teto do long-poll
+const ADMIN_KEY = process.env.ADMIN_KEY || "";
+const BANS_FILE = process.env.BANS_FILE || path.join(__dirname, "bans.json");
+const PROTECTED = new Set(
+  String(process.env.OWNER_USER_IDS || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isSafeInteger(n) && n > 0)
+);
+const TTL_MS = 45 * 1000;                 // some da lista se nao der ping por 45 s
+const MAX_BODY = 8 * 1024;
+const MAX_SECONDS = 10 * 365 * 24 * 3600; // teto: 10 anos
 
-const presence = new Map();      // userId -> { u, n, d, p, j, t }
-const rooms = new Map();         // gameId -> { msgs, next, waiters, active }
-const lastSend = new Map();      // userId -> ms da ultima mensagem
+if (ADMIN_KEY.length < 16) console.warn("[relay] ADMIN_KEY ausente ou com menos de 16 caracteres: /list e /admin/* ficam desativados");
+if (!HUB_KEY) console.warn("[relay] HUB_KEY vazia: /ping e /check aceitam qualquer origem");
 
-function room(g) {
-  let r = rooms.get(g);
-  if (!r) { r = { msgs: [], next: 1, waiters: new Set(), active: new Map() }; rooms.set(g, r); }
-  return r;
+function safeEq(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a)).digest();
+  const hb = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
-function reply(res, code, obj) {
-  if (res.writableEnded) return;
+const hubOk = (req) => !HUB_KEY || safeEq(req.headers["x-hub-key"] || "", HUB_KEY);
+const adminOk = (req) => ADMIN_KEY.length >= 16 && safeEq(req.headers["x-admin-key"] || "", ADMIN_KEY);
+
+// limite simples por IP (por minuto)
+const hits = new Map();
+function limited(ip, max) {
+  const now = Date.now();
+  let h = hits.get(ip);
+  if (!h || now - h.t > 60000) { h = { n: 0, t: now }; hits.set(ip, h); }
+  h.n++;
+  return h.n > max;
+}
+setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (now - h.t > 60000) hits.delete(k); }, 60000).unref();
+
+// ---- estado -------------------------------------------------------------------------------------------------------------
+const users = new Map(); // u -> {u,n,d,p,j,t}
+const bans = new Map();  // u -> {u,n,d,reason,by,at,until}   until === null => permanente
+
+function loadBans() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(BANS_FILE, "utf8"));
+    for (const b of raw.bans || []) if (Number.isSafeInteger(b.u)) bans.set(b.u, b);
+    console.log("[relay] bans carregados:", bans.size);
+  } catch (e) {
+    if (e.code !== "ENOENT") console.warn("[relay] falha ao ler bans:", e.message);
+  }
+}
+function saveBans() {
+  try {
+    const tmp = BANS_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ bans: [...bans.values()] }));
+    fs.renameSync(tmp, BANS_FILE);
+  } catch (e) {
+    console.warn("[relay] falha ao salvar bans (sem Volume os bans somem no redeploy):", e.message);
+  }
+}
+function activeBan(u) {
+  const b = bans.get(u);
+  if (!b) return null;
+  if (b.until !== null && Date.now() >= b.until) { bans.delete(u); saveBans(); return null; }
+  return b;
+}
+function banView(b) {
+  const now = Date.now();
+  return {
+    u: b.u, n: b.n, d: b.d, reason: b.reason, by: b.by,
+    ago: Math.max(0, Math.floor((now - b.at) / 1000)),
+    perm: b.until === null,
+    left: b.until === null ? 0 : Math.max(0, Math.ceil((b.until - now) / 1000)),
+  };
+}
+loadBans();
+setInterval(() => {
+  const now = Date.now();
+  for (const [u, t] of users) if (now - t.t > TTL_MS) users.delete(u);
+  let changed = false;
+  for (const [u, b] of bans) if (b.until !== null && now >= b.until) { bans.delete(u); changed = true; }
+  if (changed) saveBans();
+}, 15000).unref();
+
+// ---- util ---------------------------------------------------------------------------------------------------------------
+const str = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, max) : "");
+const uid = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
+function send(res, code, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), "Cache-Control": "no-store" });
+  res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "Content-Length": Buffer.byteLength(body) });
   res.end(body);
 }
-function readBody(req, limit = 4096) {
+function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
-    req.on("data", c => {
+    req.on("data", (c) => {
       size += c.length;
-      if (size > limit) { reject(new Error("body too large")); req.destroy(); } else chunks.push(c);
+      if (size > MAX_BODY) { reject(Object.assign(new Error("too large"), { code: 413 })); req.destroy(); return; }
+      chunks.push(c);
     });
     req.on("end", () => {
-      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); }
-      catch (e) { reject(new Error("bad json")); }
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+      catch { reject(Object.assign(new Error("bad json"), { code: 400 })); }
     });
     req.on("error", reject);
   });
 }
-const str = (v, max) => String(v == null ? "" : v).slice(0, max);
-const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-function cleanText(t) {
-  const s = String(t == null ? "" : t)
-    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
-    .replace(/\s+/g, " ").trim();
-  return Array.from(s).slice(0, MAX_LEN).join("");
-}
-function stats(r) {
-  const now = Date.now();
-  const users = new Set(), jobs = new Set();
-  for (const [k, a] of r.active) {
-    if (now - a.t > CHAT_ACTIVE_TTL) r.active.delete(k);
-    else { users.add(a.u); jobs.add(a.j); }
-  }
-  return { online: users.size, servers: jobs.size };
-}
-// job id nunca sai do relay: o cliente recebe apenas h=1 quando a mensagem e do proprio servidor dele
-function view(r, q, msgs) {
-  const s = stats(r);
-  return {
-    msgs: msgs.map(m => ({ id: m.id, u: m.u, n: m.n, d: m.d, t: m.t, ts: m.ts, o: m.o ? 1 : 0, h: (q.j && m.j === q.j) ? 1 : 0 })),
-    last: r.next - 1, online: s.online, servers: s.servers, epoch: EPOCH,
-  };
-}
-function flush(r) {
-  for (const w of r.waiters) {
-    const fresh = r.msgs.filter(m => m.id > w.after);
-    if (fresh.length) {
-      clearTimeout(w.timer);
-      r.waiters.delete(w);
-      reply(w.res, 200, view(r, w.q, fresh));
-    }
-  }
-}
 
+// ---- rotas --------------------------------------------------------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
   try {
+    const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "?";
     const url = new URL(req.url, "http://relay");
-    const path = url.pathname;
-    if (path === "/health") return reply(res, 200, { ok: true });
-    if (HUB_KEY && req.headers["x-hub-key"] !== HUB_KEY) return reply(res, 401, { error: "unauthorized" });
+    const route = req.method + " " + url.pathname;
 
-    // ---- Players Using ------------------------------------------------------------------------------------------------
-    if (req.method === "POST" && path === "/ping") {
+    if (route === "GET /") return send(res, 200, { ok: true });
+
+    if (route === "POST /ping") {
+      if (!hubOk(req)) return send(res, 401, { error: "unauthorized" });
+      if (limited(ip, 120)) return send(res, 429, { error: "rate limited" });
       const b = await readBody(req);
-      const u = num(b.u);
-      if (!u) return reply(res, 400, { error: "bad user" });
-      if (b.hide) presence.delete(u);
-      else presence.set(u, { u, n: str(b.n, 40), d: str(b.d, 60), p: num(b.p), j: str(b.j, 80), t: Date.now() });
-      return reply(res, 200, { ok: true });
+      const u = uid(b.u);
+      if (!u) return send(res, 400, { error: "bad u" });
+      const ban = activeBan(u);
+      if (ban) { users.delete(u); return send(res, 200, Object.assign({ ok: true, banned: true }, banView(ban))); }
+      if (b.hide === true) { users.delete(u); return send(res, 200, { ok: true }); }
+      users.set(u, {
+        u, n: str(b.n, 50), d: str(b.d, 80),
+        p: Number.isSafeInteger(b.p) ? b.p : 0, j: str(b.j, 100), t: Date.now(),
+      });
+      return send(res, 200, { ok: true });
     }
-    if (req.method === "GET" && path === "/list") {
-      const p = num(url.searchParams.get("p"));
+
+    if (route === "GET /check") {
+      if (!hubOk(req)) return send(res, 401, { error: "unauthorized" });
+      if (limited(ip, 120)) return send(res, 429, { error: "rate limited" });
+      const u = uid(Number(url.searchParams.get("u")));
+      if (!u) return send(res, 400, { error: "bad u" });
+      const ban = activeBan(u);
+      return send(res, 200, ban ? Object.assign({ banned: true }, banView(ban)) : { banned: false });
+    }
+
+    if (route === "GET /list") {
+      if (!adminOk(req)) return send(res, 401, { error: "unauthorized" });
+      if (limited(ip, 300)) return send(res, 429, { error: "rate limited" });
+      const p = Number(url.searchParams.get("p"));
       const now = Date.now();
-      const users = [];
-      for (const e of presence.values()) {
-        if (now - e.t <= PRESENCE_TTL && (!p || e.p === p)) users.push({ u: e.u, n: e.n, d: e.d, p: e.p, j: e.j });
+      const out = [];
+      for (const e of users.values()) {
+        if (now - e.t > TTL_MS || activeBan(e.u)) continue;
+        if (Number.isSafeInteger(p) && p > 0 && e.p !== p) continue;
+        out.push({ u: e.u, n: e.n, d: e.d, p: e.p, j: e.j });
       }
-      return reply(res, 200, { users });
+      return send(res, 200, { users: out });
     }
 
-    // ---- Chat All -----------------------------------------------------------------------------------------------------
-    if (req.method === "POST" && path === "/chat/send") {
+    if (route === "POST /admin/ban") {
+      if (!adminOk(req)) return send(res, 401, { error: "unauthorized" });
+      if (limited(ip, 300)) return send(res, 429, { error: "rate limited" });
       const b = await readBody(req);
-      const u = num(b.u);
-      const g = str(b.g, 20) || "0";
-      if (!u) return reply(res, 400, { error: "bad user" });
-      if (BANNED.has(String(u))) return reply(res, 403, { error: "you are banned from the chat" });
+      const u = uid(b.u);
+      if (!u) return send(res, 400, { error: "bad u" });
+      if (PROTECTED.has(u)) return send(res, 403, { error: "protected user" });
+      let seconds = Number(b.seconds);
+      if (!Number.isFinite(seconds) || seconds < 0) return send(res, 400, { error: "bad seconds" });
+      seconds = Math.min(Math.floor(seconds), MAX_SECONDS);
       const now = Date.now();
-      if (now - (lastSend.get(u) || 0) < MIN_GAP_MS) return reply(res, 429, { error: "slow down" });
-      const text = cleanText(b.t);
-      if (!text) return reply(res, 400, { error: "empty message" });
-      lastSend.set(u, now);
-      const r = room(g);
-      const m = {
-        id: r.next++, u, n: str(b.n, 40), d: str(b.d, 60), t: text, ts: Math.floor(now / 1000), j: str(b.j, 80),
-        o: !!OWNER_TOKEN && b.k === OWNER_TOKEN,
+      const entry = {
+        u, n: str(b.n, 50), d: str(b.d, 80),
+        reason: str(b.reason, 200) || "No reason given",
+        by: str(b.by, 50) || "admin",
+        at: now, until: seconds === 0 ? null : now + seconds * 1000,
       };
-      r.msgs.push(m);
-      while (r.msgs.length > MAX_MSGS) r.msgs.shift();
-      flush(r);
-      return reply(res, 200, { ok: true, id: m.id });
+      bans.set(u, entry);
+      users.delete(u);
+      saveBans();
+      return send(res, 200, { ok: true, ban: banView(entry) });
     }
-    if (req.method === "GET" && path === "/chat") {
-      const g = str(url.searchParams.get("g"), 20) || "0";
-      const q = { u: num(url.searchParams.get("u")), j: str(url.searchParams.get("j"), 80) };
-      const afterRaw = url.searchParams.get("after");
-      let after = afterRaw === null ? -1 : Math.floor(num(afterRaw));
-      const limit = Math.min(100, Math.max(1, Math.floor(num(url.searchParams.get("limit"))) || 40));
-      const wait = Math.min(MAX_WAIT_S, Math.max(0, num(url.searchParams.get("wait"))));
-      const r = room(g);
-      if (q.u) r.active.set(q.u + ":" + q.j, { u: q.u, j: q.j, t: Date.now() });
-      // after < 0 = primeira carga (historico); after > ultimo id = relay reiniciou (tambem manda historico)
-      if (after < 0 || after > r.next - 1) return reply(res, 200, view(r, q, r.msgs.slice(-limit)));
-      const fresh = r.msgs.filter(m => m.id > after);
-      if (fresh.length || wait <= 0) return reply(res, 200, view(r, q, fresh));
-      const w = { res, q, after, timer: null };
-      w.timer = setTimeout(() => { r.waiters.delete(w); reply(res, 200, view(r, q, [])); }, wait * 1000);
-      r.waiters.add(w);
-      req.on("close", () => { clearTimeout(w.timer); r.waiters.delete(w); });
-      return;
+
+    if (route === "POST /admin/unban") {
+      if (!adminOk(req)) return send(res, 401, { error: "unauthorized" });
+      if (limited(ip, 300)) return send(res, 429, { error: "rate limited" });
+      const b = await readBody(req);
+      const u = uid(b.u);
+      if (!u) return send(res, 400, { error: "bad u" });
+      const removed = bans.delete(u);
+      if (removed) saveBans();
+      return send(res, 200, { ok: true, removed });
     }
-    reply(res, 404, { error: "not found" });
+
+    if (route === "GET /admin/bans") {
+      if (!adminOk(req)) return send(res, 401, { error: "unauthorized" });
+      if (limited(ip, 300)) return send(res, 429, { error: "rate limited" });
+      const list = [];
+      for (const u of [...bans.keys()]) { const b = activeBan(u); if (b) list.push(b); }
+      list.sort((a, b) => b.at - a.at);
+      return send(res, 200, { bans: list.map(banView) });
+    }
+
+    return send(res, 404, { error: "not found" });
   } catch (e) {
-    reply(res, 400, { error: e.message || "bad request" });
+    const code = e && (e.code === 413 || e.code === 400) ? e.code : 500;
+    if (code === 500) console.warn("[relay] erro:", e && e.message);
+    if (!res.headersSent) send(res, code, { error: code === 500 ? "server error" : e.message });
   }
 });
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, e] of presence) if (now - e.t > PRESENCE_TTL * 2) presence.delete(k);
-  for (const [k, t] of lastSend) if (now - t > 60000) lastSend.delete(k);
-  for (const [g, r] of rooms) {
-    stats(r);
-    const lastMsg = r.msgs.length ? r.msgs[r.msgs.length - 1].ts * 1000 : 0;
-    if (!r.waiters.size && !r.active.size && now - lastMsg > 6 * 3600 * 1000) rooms.delete(g);
-  }
-}, 30000).unref();
-
-server.listen(PORT, "0.0.0.0", () => console.log("DarknessHub relay on :" + PORT));
+server.listen(PORT, "0.0.0.0", () => console.log("[relay] ouvindo na porta", PORT));
+for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { saveBans(); process.exit(0); });
