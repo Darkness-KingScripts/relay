@@ -1,0 +1,13 @@
+{
+  "name": "darknesshub-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Relay m\u00ednimo para buscar um arquivo de um reposit\u00f3rio GitHub privado",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
