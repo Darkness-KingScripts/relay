@@ -1,91 +1,98 @@
-const http = require("http");
 
-const PORT = Number(process.env.PORT || 3000);
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-const GITHUB_OWNER = process.env.GITHUB_OWNER;
-const GITHUB_REPO = process.env.GITHUB_REPO;
-const GITHUB_FILE = process.env.GITHUB_FILE;
-const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
+const http = require("node:http");
+const crypto = require("node:crypto");
+
+const PORT = process.env.PORT || 3000;
+
+const OWNER = process.env.GITHUB_OWNER;
+const REPO = process.env.GITHUB_REPO;
+const BRANCH = process.env.GITHUB_BRANCH || "main";
+const TOKEN = process.env.GITHUB_TOKEN;
 const SCRIPT_KEY = process.env.SCRIPT_KEY;
-const CACHE_MS = Math.max(0, Number(process.env.SCRIPT_CACHE_MS || 15000));
+const CACHE_MS = Number(process.env.SCRIPT_CACHE_MS || 15000);
 
-let cached = null;
-let cachedAt = 0;
+const ALLOWED_FILES = ["Test", "Hub"];
+const cache = new Map();
 
-function send(res, status, body, type = "application/json; charset=utf-8") {
+function send(res, status, body, type = "application/json") {
   res.writeHead(status, {
-    "Content-Type": type,
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff"
+    "Content-Type": type + "; charset=utf-8",
+    "Cache-Control": "no-store"
   });
   res.end(body);
 }
 
-async function getScript() {
-  if (cached && Date.now() - cachedAt < CACHE_MS) return cached;
+async function getScript(file) {
+  const cached = cache.get(file);
 
-  const path = GITHUB_FILE.split("/").map(encodeURIComponent).join("/");
-  const url = `https://api.github.com/repos/${encodeURIComponent(GITHUB_OWNER)}/${encodeURIComponent(GITHUB_REPO)}/contents/${path}?ref=${encodeURIComponent(GITHUB_BRANCH)}`;
+  if (cached && Date.now() - cached.time < CACHE_MS) {
+    return cached.content;
+  }
+
+  const path = file.split("/").map(encodeURIComponent).join("/");
+  const url = `https://api.github.com/repos/${encodeURIComponent(OWNER)}/${encodeURIComponent(REPO)}/contents/${path}?ref=${encodeURIComponent(BRANCH)}`;
 
   const response = await fetch(url, {
     headers: {
-      "Accept": "application/vnd.github.raw",
-      "Authorization": `Bearer ${GITHUB_TOKEN}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "DarknessHub-Relay"
+      Authorization: `Bearer ${TOKEN}`,
+      Accept: "application/vnd.github.raw",
+      "X-GitHub-Api-Version": "2022-11-28"
     }
   });
 
   if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`GitHub respondeu ${response.status}: ${detail.slice(0, 240)}`);
+    throw new Error(`GitHub HTTP ${response.status}`);
   }
 
-  const source = await response.text();
-  if (!source.trim()) throw new Error("O arquivo no GitHub está vazio.");
-  cached = source;
-  cachedAt = Date.now();
-  return source;
+  const content = await response.text();
+
+  cache.set(file, {
+    content,
+    time: Date.now()
+  });
+
+  return content;
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const url = new URL(req.url, `http://${req.headers.host}`);
 
-  if (req.method === "GET" && url.pathname === "/") {
-    return send(res, 200, JSON.stringify({
-      name: "DarknessHub Relay",
-      status: "online",
-      endpoint: "/script"
+  if (url.pathname === "/" || url.pathname === "/health") {
+    return send(res, 200, JSON.stringify({ ok: true }));
+  }
+
+  if (url.pathname !== "/script") {
+    return send(res, 404, JSON.stringify({ error: "not found" }));
+  }
+
+  const supplied = Buffer.from(url.searchParams.get("key") || "");
+  const expected = Buffer.from(SCRIPT_KEY || "");
+
+  if (
+    !expected.length ||
+    supplied.length !== expected.length ||
+    !crypto.timingSafeEqual(supplied, expected)
+  ) {
+    return send(res, 401, JSON.stringify({ error: "bad key" }));
+  }
+
+  const file = url.searchParams.get("file") || "Hub";
+
+  if (!ALLOWED_FILES.includes(file)) {
+    return send(res, 400, JSON.stringify({ error: "invalid file" }));
+  }
+
+  try {
+    const content = await getScript(file);
+    return send(res, 200, content, "text/plain");
+  } catch (error) {
+    console.error("GitHub error:", error.message);
+    return send(res, 502, JSON.stringify({
+      error: "github fetch failed"
     }));
   }
-
-  if (req.method === "GET" && url.pathname === "/health") {
-    return send(res, 200, JSON.stringify({ status: "ok" }));
-  }
-
-  if (req.method === "GET" && url.pathname === "/script") {
-    if (!SCRIPT_KEY || !GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO || !GITHUB_FILE) {
-      return send(res, 503, JSON.stringify({ error: "Configuração incompleta no Railway." }));
-    }
-
-    const supplied = url.searchParams.get("key") || "";
-    if (supplied.length !== SCRIPT_KEY.length ||
-        !require("crypto").timingSafeEqual(Buffer.from(supplied), Buffer.from(SCRIPT_KEY))) {
-      return send(res, 401, JSON.stringify({ error: "bad_key" }));
-    }
-
-    try {
-      const source = await getScript();
-      return send(res, 200, source, "text/plain; charset=utf-8");
-    } catch (error) {
-      console.error("[GitHub]", error.message);
-      return send(res, 502, JSON.stringify({ error: "Não foi possível buscar o script no GitHub." }));
-    }
-  }
-
-  return send(res, 404, JSON.stringify({ error: "not_found" }));
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`DarknessHub Relay ativo na porta ${PORT}`);
+  console.log(`DarknessHub Relay running on port ${PORT}`);
 });
