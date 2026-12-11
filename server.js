@@ -9,6 +9,7 @@ const REPO = process.env.GITHUB_REPO;
 const BRANCH = process.env.GITHUB_BRANCH || "main";
 const TOKEN = process.env.GITHUB_TOKEN;
 const SCRIPT_KEY = process.env.SCRIPT_KEY;
+console.log("SCRIPT_KEY carregada:", Boolean(SCRIPT_KEY), "Tamanho:", SCRIPT_KEY?.length);
 const CACHE_MS = Number(process.env.SCRIPT_CACHE_MS || 15000);
 
 const ALLOWED_FILES = ["Test", "Hub"];
